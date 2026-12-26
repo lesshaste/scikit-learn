@@ -950,9 +950,10 @@ by black points below.
   be used (e.g., with sparse matrices). This matrix will consume :math:`n^2`
   floats. A couple of mechanisms for getting around this are:
 
-  - Use :ref:`OPTICS <optics>` clustering in conjunction with the `extract_dbscan`
-    method. OPTICS clustering also calculates the full pairwise matrix, but only
-    keeps one row in memory at a time (memory complexity :math:`\mathcal{O}(n)`).
+  - Use :ref:`OPTICS <optics>` with ``cluster_method="dbscan"``. OPTICS builds
+    the reachability graph without storing a full pairwise distance matrix.
+    With a fixed number of features and a fixed ``min_samples``, its extra
+    memory use grows linearly with the number of samples.
 
   - A sparse radius neighborhood graph (where missing entries are presumed to be
     out of eps) can be precomputed in a memory-efficient way and dbscan can be run
@@ -1101,10 +1102,8 @@ within the cluster ``ordering_`` attribute; these two attributes are assigned
 when the model is fitted, and are used to determine cluster membership. If
 OPTICS is run with the default value of *inf* set for ``max_eps``, then DBSCAN
 style cluster extraction can be performed repeatedly in linear time for any
-given ``eps`` value using the ``cluster_optics_dbscan`` method. Setting
-``max_eps`` to a lower value will result in shorter run times, and can be
-thought of as the maximum neighborhood radius from each point to find other
-potential reachable points.
+given ``eps`` value using :func:`cluster_optics_dbscan`. Lowering ``max_eps``
+limits the neighborhood radius of each point and can reduce the run time.
 
 .. |optics_results| image:: ../auto_examples/cluster/images/sphx_glr_plot_optics_001.png
         :target: ../auto_examples/cluster/plot_optics.html

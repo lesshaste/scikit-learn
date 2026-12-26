@@ -14,6 +14,7 @@ import numpy as np
 from scipy.sparse import SparseEfficiencyWarning, issparse
 
 from sklearn.base import BaseEstimator, ClusterMixin, _fit_context
+from sklearn.cluster._optics_heap import _Candidates, _Expansion
 from sklearn.exceptions import DataConversionWarning
 from sklearn.metrics import pairwise_distances
 from sklearn.metrics.pairwise import _VALID_METRICS, PAIRWISE_BOOLEAN_FUNCTIONS
@@ -48,8 +49,8 @@ class OPTICS(ClusterMixin, BaseEstimator):
     all points (instead of computing neighbors while looping through points).
     Reachability distances to only unprocessed points are then computed, to
     construct the cluster order, similar to the original OPTICS.
-    Note that we do not employ a heap to manage the expansion
-    candidates, so the time complexity will be O(n^2).
+    A tournament tree selects the next point by reachability and sample
+    index. Dense neighborhoods can still require quadratic distance work.
 
     Read more in the :ref:`User Guide <optics>`.
 
@@ -594,7 +595,7 @@ def compute_optics_graph(
     # Start all points as 'unprocessed' ##
     reachability_ = np.empty(n_samples)
     reachability_.fill(np.inf)
-    predecessor_ = np.empty(n_samples, dtype=int)
+    predecessor_ = np.empty(n_samples, dtype=np.intp)
     predecessor_.fill(-1)
 
     nbrs = NearestNeighbors(
@@ -622,34 +623,28 @@ def compute_optics_graph(
         out=core_distances_,
     )
 
-    # Main OPTICS loop. Not parallelizable. The order that entries are
-    # written to the 'ordering_' list is important!
-    # Note that this implementation is O(n^2) theoretically, but
-    # supposedly with very low constant factors.
-    processed = np.zeros(X.shape[0], dtype=bool)
-    ordering = np.zeros(X.shape[0], dtype=int)
-    for ordering_idx in range(X.shape[0]):
-        # Choose next based on smallest reachability distance
-        # (And prefer smaller ids on ties, possibly np.inf!)
-        index = np.where(processed == 0)[0]
-        point = index[np.argmin(reachability_[index])]
+    ordering = np.empty(n_samples, dtype=np.intp)
+    # The default Minkowski and explicit Euclidean metrics use different
+    # distance kernels. Keep the same rounding and avoid overflow on squaring.
+    if (
+        nbrs._fit_method == "kd_tree"
+        and metric == "minkowski"
+        and p == 2
+        and metric_params is None
+        and n_jobs in (None, 1)
+        and type(X) is np.ndarray
+        and X.dtype == np.float64
+        and np.min(X) >= -1e130
+        and np.max(X) <= 1e130
+    ):
+        _Expansion().run(
+            nbrs._tree, max_eps, core_distances_, reachability_, predecessor_, ordering
+        )
+    else:
+        _expand(
+            X, nbrs, max_eps, core_distances_, reachability_, predecessor_, ordering
+        )
 
-        processed[point] = True
-        ordering[ordering_idx] = point
-        if core_distances_[point] != np.inf:
-            _set_reach_dist(
-                core_distances_=core_distances_,
-                reachability_=reachability_,
-                predecessor_=predecessor_,
-                point_index=point,
-                processed=processed,
-                X=X,
-                nbrs=nbrs,
-                metric=metric,
-                metric_params=metric_params,
-                p=p,
-                max_eps=max_eps,
-            )
     if np.all(np.isinf(reachability_)):
         warnings.warn(
             (
@@ -661,50 +656,38 @@ def compute_optics_graph(
     return ordering, core_distances_, reachability_, predecessor_
 
 
-def _set_reach_dist(
-    core_distances_,
-    reachability_,
-    predecessor_,
-    point_index,
-    processed,
-    X,
-    nbrs,
-    metric,
-    metric_params,
-    p,
-    max_eps,
-):
-    P = X[point_index : point_index + 1]
-    # Assume that radius_neighbors is faster without distances
-    # and we don't need all distances, nevertheless, this means
-    # we may be doing some work twice.
-    indices = nbrs.radius_neighbors(P, radius=max_eps, return_distance=False)[0]
+def _expand(X, nbrs, max_eps, core_distances, reachability, predecessor, ordering):
+    """Expand one neighborhood at a time for arbitrary distance metrics."""
+    candidates = _Candidates(len(ordering))
+    processed = np.zeros(len(ordering), dtype=bool)
+    params = dict(nbrs.metric_params or {})
+    if nbrs.metric == "minkowski":
+        params.setdefault("p", nbrs.p)
 
-    # Getting indices of neighbors that have not been processed
-    unproc = np.compress(~np.take(processed, indices), indices)
-    # Neighbors of current point are already processed.
-    if not unproc.size:
-        return
+    for i in range(len(ordering)):
+        point = candidates.pop()
+        processed[point] = True
+        ordering[i] = point
+        if core_distances[point] == np.inf:
+            continue
 
-    # Only compute distances to unprocessed neighbors:
-    if metric == "precomputed":
-        dists = X[[point_index], unproc]
-        if isinstance(dists, np.matrix):
-            dists = np.asarray(dists)
-        dists = dists.ravel()
-    else:
-        _params = dict() if metric_params is None else metric_params.copy()
-        if metric == "minkowski" and "p" not in _params:
-            # the same logic as neighbors, p is ignored if explicitly set
-            # in the dict params
-            _params["p"] = p
-        dists = pairwise_distances(P, X[unproc], metric, n_jobs=None, **_params).ravel()
+        query = X[point : point + 1]
+        indices = nbrs.radius_neighbors(query, radius=max_eps, return_distance=False)[0]
+        targets = indices[~processed[indices]]
+        if not targets.size:
+            continue
+        if nbrs.metric == "precomputed":
+            distances = np.asarray(X[[point], targets])
+        else:
+            distances = pairwise_distances(query, X[targets], nbrs.metric, **params)
 
-    rdists = np.maximum(dists, core_distances_[point_index])
-    np.around(rdists, decimals=np.finfo(rdists.dtype).precision, out=rdists)
-    improved = np.where(rdists < np.take(reachability_, unproc))
-    reachability_[unproc[improved]] = rdists[improved]
-    predecessor_[unproc[improved]] = point_index
+        values = np.maximum(distances.ravel(), core_distances[point])
+        np.around(values, decimals=np.finfo(values.dtype).precision, out=values)
+        improved = values < reachability[targets]
+        targets = targets[improved].astype(np.intp, copy=False)
+        reachability[targets] = values[improved]
+        predecessor[targets] = point
+        candidates.decrease(targets, reachability)
 
 
 @validate_params(

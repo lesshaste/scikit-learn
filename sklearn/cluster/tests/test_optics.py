@@ -8,12 +8,13 @@ import pytest
 
 from sklearn.cluster import DBSCAN, OPTICS
 from sklearn.cluster._optics import _extend_region, _extract_xi_labels
+from sklearn.cluster._optics_heap import _Expansion
 from sklearn.cluster.tests.common import generate_clustered_data
 from sklearn.datasets import make_blobs
 from sklearn.exceptions import DataConversionWarning, EfficiencyWarning
 from sklearn.metrics.cluster import contingency_matrix
 from sklearn.metrics.pairwise import pairwise_distances
-from sklearn.neighbors import kneighbors_graph, sort_graph_by_row_values
+from sklearn.neighbors import KDTree, kneighbors_graph, sort_graph_by_row_values
 from sklearn.utils import shuffle
 from sklearn.utils._testing import (
     assert_allclose,
@@ -398,6 +399,136 @@ def test_processing_order():
     assert_array_equal(clust.reachability_, [np.inf, 10, 10, 15])
     assert_array_equal(clust.core_distances_, [10, 15, np.inf, np.inf])
     assert_array_equal(clust.ordering_, [0, 1, 2, 3])
+
+
+@pytest.mark.parametrize("max_eps", [4, np.inf])
+def test_optics_ties_and_repeated_decreases(max_eps):
+    # Indices 3 and 4 tie at distance 1. Index 2 improves from 4 to 3
+    # and then to 2. With a finite radius there are two restarts at inf.
+    X = np.array([[0], [12], [4], [-1], [1], [2], [13], [25]], dtype=float)
+    model = OPTICS(min_samples=2, max_eps=max_eps, algorithm="kd_tree").fit(X)
+    assert_array_equal(model.ordering_, [0, 3, 4, 5, 2, 1, 6, 7])
+    if max_eps == 4:
+        assert_array_equal(model.reachability_, [np.inf, np.inf, 2, 1, 1, 1, 1, np.inf])
+        assert_array_equal(model.predecessor_, [-1, -1, 5, 0, 0, 4, 1, -1])
+    else:
+        assert_array_equal(model.reachability_, [np.inf, 8, 2, 1, 1, 1, 1, 12])
+        assert_array_equal(model.predecessor_, [-1, 2, 5, 0, 0, 4, 1, 6])
+
+
+@pytest.mark.parametrize("n_features", [2, 3, 5])
+def test_optics_bridge_ties(n_features):
+    # Three edges into the last pair tie for the shortest bridge.
+    # Target 4 wins over 5. Sources 1 and 2 tie for target 4, and 2
+    # was processed first despite having the larger sample index.
+    X = np.zeros((6, n_features))
+    X[:, :2] = [[0, 0], [3, 2], [3, 1], [0, 1], [6, 1.5], [6, 2.5]]
+    model = OPTICS(min_samples=2, algorithm="kd_tree", leaf_size=1).fit(X)
+    assert_array_equal(model.ordering_, [0, 3, 2, 1, 4, 5])
+    assert_array_equal(model.predecessor_, [-1, 2, 3, 0, 2, 4])
+    assert_array_equal(
+        model.reachability_, [np.inf, 1, 3, 1, np.round(np.sqrt(9.25), 15), 1]
+    )
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_optics_radius_box_boundary(extra):
+    # sqrt(3) rounds down, so its rounded square is below 3. A fully
+    # enclosed box and a partially covered leaf differ at this boundary.
+    X = np.array([[0, 0, 0], [0, 0, 0], [1, 1, 1], [1, 1, 1]], dtype=float)
+    if extra:
+        X = np.vstack([X, [5.0, 5.0, 5.0]])
+    radius = np.sqrt(3.0)
+    model = OPTICS(
+        min_samples=2, algorithm="kd_tree", max_eps=radius, cluster_method="dbscan"
+    ).fit(X)
+    assert_array_equal(model.ordering_, np.arange(len(X)))
+    assert model.predecessor_[2] == (-1 if extra else 0)
+    expected = np.inf if extra else np.round(radius, 15)
+    assert model.reachability_[2] == expected
+
+
+@pytest.mark.parametrize(
+    "points, radius_hex, leaf_size",
+    [
+        ([[0.6, 3.26]] * 2, "0x1.a849e369a118ep+1", 1),
+        ([[0.03, 2.61]] * 2 + [[10, 10]], "0x1.4e1a2124da538p+1", 30),
+    ],
+)
+def test_optics_radius_rounding(points, radius_hex, leaf_size):
+    # Box and partial-leaf comparisons can depend on pow vs sqrt and on
+    # fused multiply-adds. Use the fitted tree's arithmetic on this build.
+    X = np.array([[0, 0], [0, 0]] + points)
+    radius = float.fromhex(radius_hex)
+    tree = KDTree(X, leaf_size=leaf_size)
+    admitted = 2 in tree.query_radius(X[:1], r=radius)[0]
+    model = OPTICS(
+        min_samples=2,
+        algorithm="kd_tree",
+        leaf_size=leaf_size,
+        max_eps=radius,
+        cluster_method="dbscan",
+    ).fit(X)
+    assert model.predecessor_[2] == (0 if admitted else -1)
+
+
+@pytest.mark.parametrize("radius", [0.0, 0.55, 2.0])
+def test_optics_radius_matches_row_queries(radius):
+    # Quantisation creates ties. The largest radius covers every point.
+    X = np.random.RandomState(42).randint(0, 10, size=(150, 3)) / 10.0
+    X[1:5] = X[0]
+    params = dict(algorithm="kd_tree", leaf_size=3, min_samples=3, max_eps=radius)
+    model = OPTICS(**params).fit(X)
+    # Explicit metric_params routes through the public row-by-row interface.
+    reference = OPTICS(**params, metric_params={}).fit(X)
+    for name in ("core_distances_", "ordering_", "predecessor_", "reachability_"):
+        assert_array_equal(getattr(model, name), getattr(reference, name))
+
+
+def test_optics_consecutive_boundary_queries():
+    # Every step reaches its target at exactly max_eps, so each source needs
+    # its own membership query.
+    X = np.arange(4, dtype=float).reshape(-1, 1)
+    model = OPTICS(
+        min_samples=2, max_eps=1, algorithm="kd_tree", cluster_method="dbscan"
+    ).fit(X)
+    assert_array_equal(model.ordering_, [0, 1, 2, 3])
+    assert_array_equal(model.predecessor_, [-1, 0, 1, 2])
+    assert_array_equal(model.reachability_, [np.inf, 1, 1, 1])
+
+
+def test_optics_edge_at_deferral_threshold():
+    # Edges of weight 2 equal the threshold used to postpone long edges.
+    X = np.array([[6], [7], [4], [2], [4]], dtype=float)
+    model = OPTICS(
+        min_samples=2, algorithm="kd_tree", leaf_size=2, cluster_method="dbscan"
+    ).fit(X)
+    assert_array_equal(model.ordering_, [0, 1, 2, 4, 3])
+    assert_array_equal(model.predecessor_, [-1, 0, 0, 2, 2])
+    assert_array_equal(model.reachability_, [np.inf, 1, 2, 2, 0])
+
+
+@pytest.mark.parametrize("budget", [0, 5, 4096])
+def test_optics_search_budget(budget):
+    # Replay at once, replay after some crossings, and never replay.
+    X = np.random.RandomState(0).randint(0, 6, size=(60, 2)) * 10.0
+    X = np.vstack([X, X])
+    reference = OPTICS(
+        algorithm="kd_tree",
+        leaf_size=3,
+        min_samples=2,
+        metric_params={},
+        cluster_method="dbscan",
+    ).fit(X)
+    reach = np.full(len(X), np.inf)
+    predecessor = np.full(len(X), -1, dtype=np.intp)
+    ordering = np.empty(len(X), dtype=np.intp)
+    core = reference.core_distances_
+    tree = KDTree(X, leaf_size=3)
+    _Expansion().run(tree, np.inf, core, reach, predecessor, ordering, budget=budget)
+    assert_array_equal(ordering, reference.ordering_)
+    assert_array_equal(predecessor, reference.predecessor_)
+    assert_array_equal(reach, reference.reachability_)
 
 
 def test_compare_to_ELKI():

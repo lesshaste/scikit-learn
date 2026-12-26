@@ -11,12 +11,16 @@ cluster_extension_metadata = {
     {'sources': [cython_gen.process('_k_means_elkan.pyx')], 'dependencies': [openmp_dep]},
   '_k_means_minibatch':
     {'sources': [cython_gen.process('_k_means_minibatch.pyx')], 'dependencies': [openmp_dep]},
+  '_optics_heap':
+    {'sources': [cython_gen_cpp.process('_optics_heap.pyx'), metrics_cython_tree],
+     'cpp_args': meson.get_compiler('cpp').get_supported_arguments('-ffp-contract=off')},
 }
 
 foreach ext_name, ext_dict : cluster_extension_metadata
   py.extension_module(
     ext_name,
     [ext_dict.get('sources'), utils_cython_tree],
+    cpp_args: ext_dict.get('cpp_args', []),
     dependencies: [np_dep] + ext_dict.get('dependencies', []),
     subdir: 'sklearn/cluster',
     install: true
